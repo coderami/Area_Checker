@@ -15,10 +15,15 @@
   .row { display:flex; gap:8px; flex:1; min-width:260px; }
   input { flex:1; padding:9px 12px; border:1px solid var(--line); border-radius:8px; font-size:15px; }
   button { padding:9px 14px; border:0; border-radius:8px; background:var(--accent); color:#fff; font-size:15px; cursor:pointer; }
-  button.ghost { background:#fff; color:var(--ink); border:1px solid var(--line); }
+  button.small { padding:4px 9px; font-size:13px; background:#fff; color:var(--ink); border:1px solid var(--line); }
   button:disabled { opacity:.5; cursor:not-allowed; }
-  #map { flex:1; }
+  #map { flex:1; min-height:200px; }
   #status { padding:10px 16px; font-size:15px; background:#fff; border-top:1px solid var(--line); min-height:44px; }
+  #areas { max-height:28vh; overflow-y:auto; background:#fff; border-top:1px solid var(--line); }
+  .area { display:flex; align-items:center; gap:8px; padding:8px 16px; border-bottom:1px solid #eef2f0; }
+  .area .dot { width:14px; height:14px; border-radius:50%; flex:none; }
+  .area .name { flex:1; font-size:15px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .empty { padding:10px 16px; color:#5b6b66; font-size:14px; }
   .yes { color:var(--yes); font-weight:600; } .no { color:var(--no); font-weight:600; }
 </style>
 </head>
@@ -29,21 +34,26 @@
     <input id="address" placeholder="Type an address, e.g. 10 Downing Street, London">
     <button id="check">Check</button>
   </div>
-  <button id="clear" class="ghost">Clear area</button>
 </header>
 <div id="map"></div>
-<div id="status">Use the polygon tool (top-left of the map) to draw your area.</div>
+<div id="status">Use the polygon tool (top-left of the map) to draw an area, then give it a name.</div>
+<div id="areas"></div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.js"></script>
 <script>
-const STORE_KEY = "area-checker-polygon";
+const STORE_KEY = "area-checker-areas";
+const OLD_KEY = "area-checker-polygon";
+const COLORS = ["#0f766e", "#b45309", "#6d28d9", "#be123c", "#1d4ed8", "#4d7c0f", "#c2410c", "#0e7490"];
+
 const map = L.map("map").setView([51.505, -0.09], 12);
 L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
   maxZoom: 19, attribution: "&copy; OpenStreetMap contributors"
 }).addTo(map);
 
 const drawn = new L.FeatureGroup().addTo(map);
+const polys = {};          // id -> Leaflet polygon
+let areas = [];            // [{id, name, color, points:[[lat,lng],...]}]
 let marker = null;
 
 map.addControl(new L.Control.Draw({
@@ -51,45 +61,100 @@ map.addControl(new L.Control.Draw({
   draw: { polygon: { allowIntersection: false, showArea: true }, polyline:false, rectangle:false, circle:false, marker:false, circlemarker:false }
 }));
 
-const status = document.getElementById("status");
-const say = (html) => status.innerHTML = html;
+const statusEl = document.getElementById("status");
+const say = (html) => statusEl.innerHTML = html;
+const esc = (s) => String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
 
 // ---- Save / load (browser localStorage) ----
-function save() {
-  const layers = drawn.getLayers();
-  if (!layers.length) return localStorage.removeItem(STORE_KEY);
-  localStorage.setItem(STORE_KEY, JSON.stringify(layers[0].getLatLngs()[0].map(p => [p.lat, p.lng])));
-}
-function load() {
-  const raw = localStorage.getItem(STORE_KEY);
-  if (!raw) return;
-  const poly = L.polygon(JSON.parse(raw), { color: "#0f766e" });
+function save() { localStorage.setItem(STORE_KEY, JSON.stringify(areas)); }
+
+function drawArea(a) {
+  const poly = L.polygon(a.points, { color: a.color, weight: 2, fillOpacity: 0.2 });
+  poly._areaId = a.id;
+  poly.bindTooltip(a.name, { permanent: true, direction: "center", className: "area-label" });
   drawn.addLayer(poly);
-  map.fitBounds(poly.getBounds());
-  say("Saved area loaded. Enter an address to check it.");
+  polys[a.id] = poly;
 }
 
-map.on(L.Draw.Event.CREATED, e => {
-  drawn.clearLayers();              // keep a single area
-  drawn.addLayer(e.layer);
-  save();
-  say("Area saved. Now enter an address to check it.");
-});
-map.on(L.Draw.Event.EDITED, save);
-map.on(L.Draw.Event.DELETED, () => { save(); say("Area removed. Draw a new one."); });
+function load() {
+  try { areas = JSON.parse(localStorage.getItem(STORE_KEY)) || []; } catch (e) { areas = []; }
+  // import the single polygon saved by the earlier version of the app
+  const old = localStorage.getItem(OLD_KEY);
+  if (old && !areas.length) {
+    areas = [{ id: Date.now().toString(36), name: "Area 1", color: COLORS[0], points: JSON.parse(old) }];
+    save(); localStorage.removeItem(OLD_KEY);
+  }
+  areas.forEach(drawArea);
+  renderList();
+  if (areas.length) {
+    map.fitBounds(drawn.getBounds());
+    say(`${areas.length} saved area${areas.length > 1 ? "s" : ""} loaded. Enter an address to check it.`);
+  }
+}
 
-document.getElementById("clear").onclick = () => {
-  drawn.clearLayers(); save();
-  if (marker) { map.removeLayer(marker); marker = null; }
-  say("Area cleared. Draw a new polygon.");
-};
+function renderList() {
+  const el = document.getElementById("areas");
+  if (!areas.length) { el.innerHTML = '<div class="empty">No areas yet. Draw one on the map.</div>'; return; }
+  el.innerHTML = areas.map(a => `
+    <div class="area" data-id="${a.id}">
+      <span class="dot" style="background:${a.color}"></span>
+      <span class="name">${esc(a.name)}</span>
+      <button class="small" data-act="zoom">Show</button>
+      <button class="small" data-act="rename">Rename</button>
+      <button class="small" data-act="delete">Delete</button>
+    </div>`).join("");
+}
+
+document.getElementById("areas").addEventListener("click", e => {
+  const btn = e.target.closest("button"); if (!btn) return;
+  const id = btn.closest(".area").dataset.id;
+  const a = areas.find(x => x.id === id);
+  if (btn.dataset.act === "zoom") map.fitBounds(polys[id].getBounds());
+  if (btn.dataset.act === "rename") {
+    const name = prompt("New name:", a.name);
+    if (name && name.trim()) { a.name = name.trim(); polys[id].setTooltipContent(esc(a.name)); save(); renderList(); }
+  }
+  if (btn.dataset.act === "delete" && confirm(`Delete "${a.name}"?`)) {
+    drawn.removeLayer(polys[id]); delete polys[id];
+    areas = areas.filter(x => x.id !== id); save(); renderList();
+  }
+});
+
+// ---- Drawing events ----
+map.on(L.Draw.Event.CREATED, e => {
+  const name = prompt("Name this area:", "Area " + (areas.length + 1));
+  if (name === null) return;                       // cancelled: don't save
+  const a = {
+    id: Date.now().toString(36) + Math.random().toString(36).slice(2, 5),
+    name: name.trim() || "Area " + (areas.length + 1),
+    color: COLORS[areas.length % COLORS.length],
+    points: e.layer.getLatLngs()[0].map(p => [p.lat, p.lng])
+  };
+  areas.push(a); drawArea(a); save(); renderList();
+  say(`Saved "${esc(a.name)}". Draw more areas or enter an address to check.`);
+});
+
+map.on(L.Draw.Event.EDITED, e => {
+  e.layers.eachLayer(l => {
+    const a = areas.find(x => x.id === l._areaId);
+    if (a) a.points = l.getLatLngs()[0].map(p => [p.lat, p.lng]);
+  });
+  save();
+});
+
+map.on(L.Draw.Event.DELETED, e => {
+  e.layers.eachLayer(l => {
+    areas = areas.filter(x => x.id !== l._areaId);
+    delete polys[l._areaId];
+  });
+  save(); renderList();
+});
 
 // ---- Point in polygon (ray casting) ----
-function pointInPolygon(lat, lng, ring) {
+function pointInPolygon(lat, lng, pts) {
   let inside = false;
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const [yi, xi] = [ring[i].lat, ring[i].lng];
-    const [yj, xj] = [ring[j].lat, ring[j].lng];
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const [yi, xi] = pts[i], [yj, xj] = pts[j];
     if ((yi > lat) !== (yj > lat) && lng < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) inside = !inside;
   }
   return inside;
@@ -106,31 +171,35 @@ async function geocode(q) {
 
 async function check() {
   const q = document.getElementById("address").value.trim();
-  const layers = drawn.getLayers();
-  if (!layers.length) return say("Draw an area first.");
+  if (!areas.length) return say("Draw at least one area first.");
   if (!q) return say("Enter an address.");
   const btn = document.getElementById("check");
   btn.disabled = true; say("Looking up address…");
   try {
     const hit = await geocode(q);
     if (!hit) return say("Address not found. Try adding the city or country.");
-    const inside = pointInPolygon(hit.lat, hit.lng, layers[0].getLatLngs()[0]);
+    const matches = areas.filter(a => pointInPolygon(hit.lat, hit.lng, a.points));
+    areas.forEach(a => polys[a.id].setStyle({ weight: matches.includes(a) ? 5 : 2 }));
     if (marker) map.removeLayer(marker);
-    marker = L.marker([hit.lat, hit.lng]).addTo(map).bindPopup(hit.name).openPopup();
+    marker = L.marker([hit.lat, hit.lng]).addTo(map).bindPopup(esc(hit.name)).openPopup();
     map.panTo([hit.lat, hit.lng]);
-    say(`<span class="${inside ? "yes" : "no"}">${inside ? "Inside the area" : "Outside the area"}</span> — ${hit.name}`);
+    const result = matches.length
+      ? `<span class="yes">Inside: ${matches.map(a => esc(a.name)).join(", ")}</span>`
+      : `<span class="no">Outside all areas</span>`;
+    say(`${result} — ${esc(hit.name)}`);
   } catch (err) {
-    say("Error: " + err.message);
+    say("Error: " + esc(err.message));
   } finally { btn.disabled = false; }
 }
 
 document.getElementById("check").onclick = check;
 document.getElementById("address").addEventListener("keydown", e => { if (e.key === "Enter") check(); });
+
 load();
-if (!drawn.getLayers().length && navigator.geolocation) {
+if (!areas.length && navigator.geolocation) {
   navigator.geolocation.getCurrentPosition(
     pos => map.setView([pos.coords.latitude, pos.coords.longitude], 14),
-    () => {} // if the user declines, keep the default view
+    () => {}
   );
 }
 </script>
