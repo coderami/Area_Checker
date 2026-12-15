@@ -25,6 +25,19 @@
   .area .name { flex:1; font-size:15px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .empty { padding:10px 16px; color:#5b6b66; font-size:14px; }
   .yes { color:var(--yes); font-weight:600; } .no { color:var(--no); font-weight:600; }
+  [hidden] { display:none !important; }
+  button.ghost { background:#fff; color:var(--ink); border:1px solid var(--line); }
+  #bulk { position:fixed; inset:0; z-index:2000; background:rgba(22,35,31,.45); display:flex; align-items:flex-end; justify-content:center; }
+  #bulk .panel { background:#fff; width:100%; max-width:720px; max-height:90vh; overflow-y:auto; border-radius:14px 14px 0 0; padding:16px; }
+  #bulk .head { display:flex; justify-content:space-between; align-items:center; }
+  #bulk h2 { font-size:18px; margin:0; }
+  #bulk h3 { font-size:15px; margin:16px 0 4px; }
+  #bulk ul { margin:0; padding-left:20px; font-size:14px; }
+  #bulk .hint { font-size:13px; color:#5b6b66; margin:8px 0; }
+  #bulkText { width:100%; padding:10px; border:1px solid var(--line); border-radius:8px; font:14px system-ui, sans-serif; resize:vertical; }
+  #bulk .actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; align-items:center; }
+  .filebtn { padding:9px 14px; border:1px solid var(--line); border-radius:8px; font-size:15px; cursor:pointer; }
+  #bulkProgress { margin-top:10px; font-size:14px; }
 </style>
 </head>
 <body>
@@ -34,10 +47,27 @@
     <input id="address" placeholder="Type an address, e.g. 10 Downing Street, London">
     <button id="check">Check</button>
   </div>
+  <button id="bulkOpen" class="ghost">Bulk check</button>
 </header>
 <div id="map"></div>
 <div id="status">Use the polygon tool (top-left of the map) to draw an area, then give it a name.</div>
 <div id="areas"></div>
+
+<section id="bulk" hidden>
+  <div class="panel">
+    <div class="head"><h2>Bulk check</h2><button class="small" id="bulkClose">Close</button></div>
+    <p class="hint">One address per line, with city or country. Lookups run at about one per second.</p>
+    <textarea id="bulkText" rows="6" placeholder="221B Baker Street, London&#10;10 Downing Street, London&#10;..."></textarea>
+    <div class="actions">
+      <label class="filebtn">Load .txt or .csv<input type="file" id="bulkFile" accept=".txt,.csv,text/plain" hidden></label>
+      <button id="bulkRun">Check all</button>
+      <button id="bulkCancel" class="small" hidden>Stop</button>
+      <button id="bulkDl" class="small" hidden>Download CSV</button>
+    </div>
+    <div id="bulkProgress"></div>
+    <div id="bulkResults"></div>
+  </div>
+</section>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.js"></script>
@@ -193,6 +223,81 @@ async function check() {
 }
 
 document.getElementById("check").onclick = check;
+
+// ---- Bulk check: group a list of addresses by area ----
+const $ = (id) => document.getElementById(id);
+const bulkLayer = L.layerGroup().addTo(map);
+const geoCache = {};
+let bulkRows = [], cancelBulk = false, running = false;
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+$("bulkOpen").onclick = () => {
+  if (!areas.length) return say("Draw at least one area first.");
+  $("bulk").hidden = false;
+};
+$("bulkClose").onclick = () => { $("bulk").hidden = true; };
+$("bulkCancel").onclick = () => { cancelBulk = true; };
+$("bulkFile").onchange = async (e) => {
+  const f = e.target.files[0];
+  if (f) $("bulkText").value = await f.text();
+  e.target.value = "";
+};
+
+function renderBulk() {
+  const groups = {};
+  bulkRows.forEach(r => r.groups.forEach(g => (groups[g] = groups[g] || []).push(r.addr)));
+  const order = [...areas.map(a => a.name), "Outside all areas", "Address not found", "Lookup failed"];
+  const names = [...new Set([...order, ...Object.keys(groups)])].filter(n => groups[n]);
+  $("bulkResults").innerHTML = names.map(n =>
+    `<h3>${esc(n)} (${groups[n].length})</h3><ul>${groups[n].map(a => `<li>${esc(a)}</li>`).join("")}</ul>`
+  ).join("");
+}
+
+async function runBulk() {
+  if (running) return;
+  const lines = $("bulkText").value.split("\n").map(s => s.trim()).filter(Boolean);
+  if (!lines.length) { $("bulkProgress").textContent = "Paste at least one address."; return; }
+  running = true; cancelBulk = false; bulkRows = []; bulkLayer.clearLayers();
+  $("bulkRun").disabled = true; $("bulkCancel").hidden = false; $("bulkDl").hidden = true;
+  $("bulkResults").innerHTML = "";
+
+  for (let i = 0; i < lines.length; i++) {
+    if (cancelBulk) break;
+    const addr = lines[i], key = addr.toLowerCase();
+    $("bulkProgress").textContent = `Checking ${i + 1} of ${lines.length}…`;
+    let hit = geoCache[key];
+    if (hit === undefined) {
+      try { hit = await geocode(addr); geoCache[key] = hit; } catch (e) { hit = "error"; }
+      if (i < lines.length - 1) await sleep(1100);   // respect Nominatim's 1 request/second limit
+    }
+    let groups, lat = "", lng = "";
+    if (hit === "error") groups = ["Lookup failed"];
+    else if (!hit) groups = ["Address not found"];
+    else {
+      lat = hit.lat; lng = hit.lng;
+      const matches = areas.filter(a => pointInPolygon(lat, lng, a.points));
+      groups = matches.length ? matches.map(a => a.name) : ["Outside all areas"];
+      L.circleMarker([lat, lng], { radius: 6, color: matches.length ? matches[0].color : "#64748b", fillOpacity: 0.9 })
+        .addTo(bulkLayer).bindPopup(esc(addr) + "<br>" + esc(groups.join(", ")));
+    }
+    bulkRows.push({ addr, groups, lat, lng });
+    renderBulk();
+  }
+
+  $("bulkProgress").textContent = (cancelBulk ? "Stopped. " : "Done. ") + `${bulkRows.length} address${bulkRows.length === 1 ? "" : "es"} checked.`;
+  running = false; $("bulkRun").disabled = false; $("bulkCancel").hidden = true;
+  $("bulkDl").hidden = !bulkRows.length;
+}
+$("bulkRun").onclick = runBulk;
+
+$("bulkDl").onclick = () => {
+  const q = (s) => '"' + String(s).replace(/"/g, '""') + '"';
+  const csv = ["address,areas,lat,lng", ...bulkRows.map(r => [q(r.addr), q(r.groups.join("; ")), r.lat, r.lng].join(","))].join("\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+  a.download = "address-areas.csv";
+  a.click();
+};
 document.getElementById("address").addEventListener("keydown", e => { if (e.key === "Enter") check(); });
 
 load();
