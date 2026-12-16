@@ -47,6 +47,7 @@
     <input id="address" placeholder="Type an address, e.g. 10 Downing Street, London">
     <button id="check">Check</button>
   </div>
+  <button id="uploadOpen" class="ghost">Upload file</button>
   <button id="bulkOpen" class="ghost">Bulk check</button>
 </header>
 <div id="map"></div>
@@ -59,7 +60,7 @@
     <p class="hint">One address per line, with city or country. Lookups run at about one per second.</p>
     <textarea id="bulkText" rows="6" placeholder="221B Baker Street, London&#10;10 Downing Street, London&#10;..."></textarea>
     <div class="actions">
-      <label class="filebtn">Load .txt or .csv<input type="file" id="bulkFile" accept=".txt,.csv,text/plain" hidden></label>
+      <label class="filebtn">Load .txt, .csv or .xlsx<input type="file" id="bulkFile" accept=".txt,.csv,.xlsx,.xls" hidden></label>
       <button id="bulkRun">Check all</button>
       <button id="bulkCancel" class="small" hidden>Stop</button>
       <button id="bulkDl" class="small" hidden>Download CSV</button>
@@ -71,6 +72,7 @@
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script>
 const STORE_KEY = "area-checker-areas";
 const OLD_KEY = "area-checker-polygon";
@@ -237,10 +239,55 @@ $("bulkOpen").onclick = () => {
 };
 $("bulkClose").onclick = () => { $("bulk").hidden = true; };
 $("bulkCancel").onclick = () => { cancelBulk = true; };
+$("uploadOpen").onclick = () => {
+  if (!areas.length) return say("Draw at least one area first.");
+  $("bulk").hidden = false;
+  $("bulkFile").click();
+};
+
+function parseCSV(t) {
+  const rows = []; let r = [], c = "", q = false;
+  for (let i = 0; i < t.length; i++) {
+    const ch = t[i];
+    if (q) { if (ch === '"') { if (t[i + 1] === '"') { c += '"'; i++; } else q = false; } else c += ch; }
+    else if (ch === '"') q = true;
+    else if (ch === ",") { r.push(c); c = ""; }
+    else if (ch === "\n" || ch === "\r") { if (ch === "\r" && t[i + 1] === "\n") i++; r.push(c); rows.push(r); r = []; c = ""; }
+    else c += ch;
+  }
+  r.push(c); rows.push(r);
+  return rows;
+}
+
+// Use the column headed "address" if there is one, otherwise the first column
+function addressesFromRows(rows) {
+  rows = rows.filter(r => r.some(c => String(c ?? "").trim()));
+  if (!rows.length) return [];
+  const col = rows[0].findIndex(c => /address/i.test(String(c)));
+  const start = col >= 0 ? 1 : 0, idx = col >= 0 ? col : 0;
+  return rows.slice(start).map(r => String(r[idx] ?? "").trim()).filter(Boolean);
+}
+
 $("bulkFile").onchange = async (e) => {
   const f = e.target.files[0];
-  if (f) $("bulkText").value = await f.text();
   e.target.value = "";
+  if (!f) return;
+  try {
+    const ext = f.name.split(".").pop().toLowerCase();
+    let list;
+    if (ext === "xlsx" || ext === "xls") {
+      const wb = XLSX.read(await f.arrayBuffer(), { type: "array" });
+      list = addressesFromRows(XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: "" }));
+    } else if (ext === "csv") {
+      list = addressesFromRows(parseCSV(await f.text()));
+    } else {
+      list = (await f.text()).split("\n").map(s => s.trim()).filter(Boolean);
+    }
+    $("bulkText").value = list.join("\n");
+    $("bulkProgress").textContent = `${list.length} address${list.length === 1 ? "" : "es"} loaded from ${f.name}. Click "Check all".`;
+  } catch (err) {
+    $("bulkProgress").textContent = "Could not read that file: " + err.message;
+  }
 };
 
 function renderBulk() {
