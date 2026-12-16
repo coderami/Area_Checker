@@ -58,6 +58,7 @@
   <div class="panel">
     <div class="head"><h2>Bulk check</h2><button class="small" id="bulkClose">Close</button></div>
     <p class="hint">One address per line, with city or country. Lookups run at about one per second.</p>
+    <input id="bulkPlace" style="width:100%;margin-bottom:8px" placeholder="Default place added to every address, e.g. Istanbul, Turkey (optional)">
     <textarea id="bulkText" rows="6" placeholder="221B Baker Street, London&#10;10 Downing Street, London&#10;..."></textarea>
     <div class="actions">
       <label class="filebtn">Load .txt, .csv or .xlsx<input type="file" id="bulkFile" accept=".txt,.csv,.xlsx,.xls" hidden></label>
@@ -193,12 +194,57 @@ function pointInPolygon(lat, lng, pts) {
 }
 
 // ---- Geocoding (OpenStreetMap Nominatim) ----
+let lastNominatim = 0;
+async function nominatim(q) {
+  const wait = lastNominatim + 1100 - Date.now();   // Nominatim allows 1 request/second
+  if (wait > 0) await new Promise(r => setTimeout(r, wait));
+  lastNominatim = Date.now();
+  const res = await fetch("https://nominatim.openstreetmap.org/search?format=json&limit=1&q=" + encodeURIComponent(q));
+  if (!res.ok) throw new Error("Nominatim " + res.status);
+  const d = await res.json();
+  return d[0] ? { lat: +d[0].lat, lng: +d[0].lon, name: d[0].display_name } : null;
+}
+
+// Photon (OpenStreetMap data) is more tolerant of typos and partial addresses
+async function photon(q) {
+  let url = "https://photon.komoot.io/api/?limit=1&q=" + encodeURIComponent(q);
+  if (areas.length) { const c = drawn.getBounds().getCenter(); url += `&lat=${c.lat}&lon=${c.lng}`; }
+  const res = await fetch(url);
+  if (!res.ok) throw new Error("Photon " + res.status);
+  const f = (await res.json()).features[0];
+  if (!f) return null;
+  const p = f.properties;
+  const street = p.housenumber && p.street ? p.housenumber + " " + p.street : p.street;
+  const name = [p.name, street, p.city || p.county, p.state, p.country].filter(Boolean).join(", ");
+  return { lat: f.geometry.coordinates[1], lng: f.geometry.coordinates[0], name };
+}
+
+// Alternative wordings to try when the exact address isn't found
+function variants(addr, place) {
+  const withPlace = (s) => place && !s.toLowerCase().includes(place.toLowerCase()) ? s + ", " + place : s;
+  const clean = addr
+    .replace(/\b(apt|apartment|unit|suite|ste|floor|fl|flat|daire|kat)\.?\s*[:#]?\s*\w+/gi, "")
+    .replace(/#\s*\w+/g, "")
+    .replace(/\s+/g, " ")
+    .replace(/(\s*,\s*)+/g, ", ")
+    .replace(/^[,\s]+|[,\s]+$/g, "");
+  const parts = clean.split(",").map(s => s.trim()).filter(Boolean);
+  const list = [addr, clean];
+  if (parts.length > 2) list.push(parts.slice(1).join(", "));   // drop a leading building or business name
+  return [...new Set(list.map(withPlace))];
+}
+
 async function geocode(q) {
-  const url = "https://nominatim.openstreetmap.org/search?format=json&limit=1&q=" + encodeURIComponent(q);
-  const res = await fetch(url, { headers: { "Accept": "application/json" } });
-  if (!res.ok) throw new Error("Geocoding failed (" + res.status + ")");
-  const data = await res.json();
-  return data[0] ? { lat: +data[0].lat, lng: +data[0].lon, name: data[0].display_name } : null;
+  const place = document.getElementById("bulkPlace").value.trim();
+  let tries = 0, errors = 0;
+  for (const v of variants(q, place)) {
+    for (const fn of [nominatim, photon]) {
+      tries++;
+      try { const hit = await fn(v); if (hit) return hit; } catch (e) { errors++; }
+    }
+  }
+  if (errors === tries) throw new Error("Geocoding services unreachable");
+  return null;
 }
 
 async function check() {
@@ -292,11 +338,11 @@ $("bulkFile").onchange = async (e) => {
 
 function renderBulk() {
   const groups = {};
-  bulkRows.forEach(r => r.groups.forEach(g => (groups[g] = groups[g] || []).push(r.addr)));
+  bulkRows.forEach(r => r.groups.forEach(g => (groups[g] = groups[g] || []).push(r)));
   const order = [...areas.map(a => a.name), "Outside all areas", "Address not found", "Lookup failed"];
   const names = [...new Set([...order, ...Object.keys(groups)])].filter(n => groups[n]);
   $("bulkResults").innerHTML = names.map(n =>
-    `<h3>${esc(n)} (${groups[n].length})</h3><ul>${groups[n].map(a => `<li>${esc(a)}</li>`).join("")}</ul>`
+    `<h3>${esc(n)} (${groups[n].length})</h3><ul>${groups[n].map(r => `<li>${esc(r.addr)}${r.found ? `<br><small style="color:#5b6b66">↳ found as: ${esc(r.found)}</small>` : ""}</li>`).join("")}</ul>`
   ).join("");
 }
 
@@ -315,19 +361,18 @@ async function runBulk() {
     let hit = geoCache[key];
     if (hit === undefined) {
       try { hit = await geocode(addr); geoCache[key] = hit; } catch (e) { hit = "error"; }
-      if (i < lines.length - 1) await sleep(1100);   // respect Nominatim's 1 request/second limit
     }
-    let groups, lat = "", lng = "";
+    let groups, lat = "", lng = "", found = "";
     if (hit === "error") groups = ["Lookup failed"];
     else if (!hit) groups = ["Address not found"];
     else {
-      lat = hit.lat; lng = hit.lng;
+      lat = hit.lat; lng = hit.lng; found = hit.name;
       const matches = areas.filter(a => pointInPolygon(lat, lng, a.points));
       groups = matches.length ? matches.map(a => a.name) : ["Outside all areas"];
       L.circleMarker([lat, lng], { radius: 6, color: matches.length ? matches[0].color : "#64748b", fillOpacity: 0.9 })
         .addTo(bulkLayer).bindPopup(esc(addr) + "<br>" + esc(groups.join(", ")));
     }
-    bulkRows.push({ addr, groups, lat, lng });
+    bulkRows.push({ addr, groups, lat, lng, found });
     renderBulk();
   }
 
@@ -339,7 +384,7 @@ $("bulkRun").onclick = runBulk;
 
 $("bulkDl").onclick = () => {
   const q = (s) => '"' + String(s).replace(/"/g, '""') + '"';
-  const csv = ["address,areas,lat,lng", ...bulkRows.map(r => [q(r.addr), q(r.groups.join("; ")), r.lat, r.lng].join(","))].join("\n");
+  const csv = ["address,areas,lat,lng,found_as", ...bulkRows.map(r => [q(r.addr), q(r.groups.join("; ")), r.lat, r.lng, q(r.found)].join(","))].join("\n");
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
   a.download = "address-areas.csv";
